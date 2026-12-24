@@ -12,6 +12,11 @@ class BeatGrid:
     first_beat_ms: float
     bpm: float
 
+    def __post_init__(self) -> None:
+        # rekordbox stores a BPM of 0 for tracks it hasn't analyzed
+        if self.bpm <= 0:
+            raise ValueError("track has no BPM, analyze it in rekordbox first")
+
     @property
     def ms_per_beat(self) -> float:
         return 60_000 / self.bpm

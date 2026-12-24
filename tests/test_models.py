@@ -1,3 +1,5 @@
+import pytest
+
 from djcues.models import BeatGrid, CuePoint, Phrase, Track, CueSlot, CueProposal
 
 
@@ -42,3 +44,8 @@ def test_phrase_duration():
               position_ms=77.0, duration_ms=15000.0)
     assert p.duration_ms == 15000.0
     assert p.beat_length == 32
+
+
+def test_beat_grid_rejects_missing_bpm():
+    with pytest.raises(ValueError, match="no BPM"):
+        BeatGrid(first_beat_ms=0.0, bpm=0.0)
