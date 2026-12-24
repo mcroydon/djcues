@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from typing import Any
 
 from pyrekordbox import Rekordbox6Database
 
+from djcues import anlz
 from djcues.constants import resolve_phrase_label
 from djcues.models import BeatGrid, CuePoint, Phrase, Track, WaveformPoint
 
@@ -39,64 +41,66 @@ def find_playlist(name: str) -> Any | None:
     return folder_match
 
 
-def _extract_beat_grid(track_content: Any) -> BeatGrid:
-    """Extract BPM and first beat position from a track's analysis files."""
-    db = get_db()
+def _read_anlz_sections(track_content: Any) -> dict[str, bytes]:
+    """Read the ANLZ sections djcues uses, leaving out any that can't be read."""
+    sections: dict[str, bytes] = {}
+    try:
+        paths = get_db().get_anlz_paths(track_content)
+    except Exception as e:
+        logger.warning("Could not find analysis files for %s: %s", track_content.Title, e)
+        return sections
+
+    for file_type, wanted in (("DAT", {"PQTZ"}), ("EXT", {"PSSI", "PWV5"})):
+        path = paths.get(file_type)
+        if path is None:
+            continue
+        try:
+            sections.update(anlz.read_sections(path, wanted))
+        except Exception as e:
+            logger.warning("Could not read %s for %s: %s", path.name, track_content.Title, e)
+    return sections
+
+
+def _extract_beat_grid(track_content: Any, sections: dict[str, bytes]) -> BeatGrid:
+    """Extract BPM and first beat position from a track's analysis data."""
     bpm = track_content.BPM / 100
 
     # Try to get first beat from ANLZ beat grid
     first_beat_ms = 0.0
     try:
-        anlz_files = db.read_anlz_files(track_content)
-        for path, af in anlz_files.items():
-            if path.suffix == ".DAT":
-                for tag in af.tags:
-                    if type(tag).__name__ == "PQTZAnlzTag":
-                        times = tag.get_times()
-                        if len(times) > 0:
-                            # times are in seconds, convert to ms
-                            first_beat_ms = float(times[0]) * 1000
-                        break
+        if "PQTZ" in sections:
+            first_beat_ms = anlz.first_beat_ms(sections["PQTZ"]) or 0.0
     except Exception as e:
         logger.warning("Could not read beat grid for %s: %s", track_content.Title, e)
 
     return BeatGrid(first_beat_ms=first_beat_ms, bpm=bpm)
 
 
-def _extract_phrases(track_content: Any, beat_grid: BeatGrid) -> list[Phrase]:
-    """Extract PSSI phrase structure from a track's ANLZ EXT file."""
-    db = get_db()
+def _extract_phrases(
+    track_content: Any, sections: dict[str, bytes], beat_grid: BeatGrid
+) -> list[Phrase]:
+    """Extract PSSI phrase structure from a track's analysis data."""
     phrases: list[Phrase] = []
+    if "PSSI" not in sections:
+        return phrases
 
     try:
-        anlz_files = db.read_anlz_files(track_content)
-        for path, af in anlz_files.items():
-            if path.suffix == ".EXT":
-                for tag in af.tags:
-                    if type(tag).__name__ == "PSSIAnlzTag":
-                        content = tag.content
-                        mood = content.mood
-                        entries = list(content.entries)
+        content = anlz.song_structure(sections["PSSI"])
+        entries = list(content.entries)
 
-                        for i, entry in enumerate(entries):
-                            next_beat = (
-                                entries[i + 1].beat
-                                if i + 1 < len(entries)
-                                else content.end_beat
-                            )
-                            label = resolve_phrase_label(mood, entry.kind)
-                            pos_ms = beat_grid.beat_to_ms(entry.beat)
-                            end_ms = beat_grid.beat_to_ms(next_beat)
+        for i, entry in enumerate(entries):
+            next_beat = entries[i + 1].beat if i + 1 < len(entries) else content.end_beat
+            pos_ms = beat_grid.beat_to_ms(entry.beat)
+            end_ms = beat_grid.beat_to_ms(next_beat)
 
-                            phrases.append(Phrase(
-                                beat_start=entry.beat,
-                                beat_end=next_beat,
-                                kind=entry.kind,
-                                label=label,
-                                position_ms=pos_ms,
-                                duration_ms=end_ms - pos_ms,
-                            ))
-                        break  # only process first PSSI tag
+            phrases.append(Phrase(
+                beat_start=entry.beat,
+                beat_end=next_beat,
+                kind=entry.kind,
+                label=resolve_phrase_label(content.mood, entry.kind),
+                position_ms=pos_ms,
+                duration_ms=end_ms - pos_ms,
+            ))
     except Exception as e:
         logger.warning("Could not read phrases for %s: %s", track_content.Title, e)
 
@@ -125,33 +129,14 @@ def _extract_cues(track_content: Any) -> list[CuePoint]:
     return cues
 
 
-def _extract_waveform(track_content: Any, max_points: int = 800) -> list[WaveformPoint] | None:
-    """Extract color waveform from PWV5 tag, downsampled for display."""
-    db = get_db()
+def _extract_waveform(
+    track_content: Any, sections: dict[str, bytes], max_points: int = 800
+) -> list[WaveformPoint] | None:
+    """Extract color waveform from PWV5 data, downsampled for display."""
+    if "PWV5" not in sections:
+        return None
     try:
-        anlz_files = db.read_anlz_files(track_content)
-        for path, af in anlz_files.items():
-            if path.suffix == ".EXT":
-                for tag in af.tags:
-                    if type(tag).__name__ == "PWV5AnlzTag":
-                        heights, colors = tag.get()
-                        n = len(heights)
-                        step = max(1, n // max_points)
-                        points: list[WaveformPoint] = []
-                        for i in range(0, n, step):
-                            # Take max height in each chunk for peak representation
-                            chunk_end = min(i + step, n)
-                            peak_idx = i
-                            for j in range(i, chunk_end):
-                                if heights[j] > heights[peak_idx]:
-                                    peak_idx = j
-                            points.append(WaveformPoint(
-                                height=float(heights[peak_idx]),
-                                red=int(colors[peak_idx, 0]),
-                                green=int(colors[peak_idx, 1]),
-                                blue=int(colors[peak_idx, 2]),
-                            ))
-                        return points
+        return anlz.color_waveform(sections["PWV5"], max_points)
     except Exception as e:
         logger.warning("Could not read waveform for %s: %s", track_content.Title, e)
     return None
@@ -188,10 +173,11 @@ def _extract_vocal_track(track_content: Any) -> list[int] | None:
 
 def load_track(track_content: Any) -> Track:
     """Load a single track with all analysis data."""
-    beat_grid = _extract_beat_grid(track_content)
-    phrases = _extract_phrases(track_content, beat_grid)
+    sections = _read_anlz_sections(track_content)
+    beat_grid = _extract_beat_grid(track_content, sections)
+    phrases = _extract_phrases(track_content, sections, beat_grid)
     cues = _extract_cues(track_content)
-    waveform = _extract_waveform(track_content)
+    waveform = _extract_waveform(track_content, sections)
     vocal_track = _extract_vocal_track(track_content)
 
     artist_name = ""
@@ -213,14 +199,23 @@ def load_track(track_content: Any) -> Track:
     )
 
 
+def get_playlist_contents(playlist_id: int) -> list[Any]:
+    """Get the database entries for a playlist's tracks, without analysis data."""
+    songs = get_db().get_playlist_songs(PlaylistID=playlist_id)
+    return [song.Content for song in songs if song.Content is not None]
+
+
+def load_tracks(contents: Iterable[Any]) -> list[Track]:
+    """Load full analysis data for the given tracks, skipping any that fail."""
+    tracks: list[Track] = []
+    for content in contents:
+        try:
+            tracks.append(load_track(content))
+        except Exception as e:
+            logger.warning("Skipping track %s: %s", content.Title, e)
+    return tracks
+
+
 def load_playlist_tracks(playlist_id: int) -> list[Track]:
     """Load all tracks from a playlist with full analysis data."""
-    db = get_db()
-    songs = list(db.get_playlist_songs(PlaylistID=playlist_id))
-    tracks: list[Track] = []
-    for song in songs:
-        try:
-            tracks.append(load_track(song.Content))
-        except Exception as e:
-            logger.warning("Skipping track %s: %s", song.Content.Title, e)
-    return tracks
+    return load_tracks(get_playlist_contents(playlist_id))

@@ -121,6 +121,7 @@ src/djcues/
     models.py       # Data model (Track, CuePoint, Phrase, BeatGrid)
     constants.py    # PSSI mood tables, cue system definition, color maps
     db.py           # Rekordbox database reader
+    anlz.py         # Fast reader for the analysis file sections we use
     strategy.py     # Cue placement heuristics
     viz.py          # HTML timeline visualizer
     review.py       # Interactive review HTML + session management
