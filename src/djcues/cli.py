@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 import warnings
 import click
 
@@ -13,8 +14,46 @@ for _name in ("pyrekordbox", "pyrekordbox.db6", "pyrekordbox.anlz"):
 warnings.filterwarnings("ignore", module="pyrekordbox")
 
 from djcues.constants import CUE_SYSTEM_BY_PAD, KIND_TO_PAD
-from djcues.db import find_playlist, load_playlist_tracks
+from djcues.db import find_playlist, get_playlist_contents, load_tracks
 from djcues.strategy import CueStrategy
+
+
+def _load_selected_tracks(playlist_id, playlist_name, track_name, all_tracks):
+    """Load the playlist tracks selected by --all or a track name.
+
+    Titles are matched before loading, because loading a track means parsing its
+    analysis files, which is far too slow to do for tracks that won't be used.
+    """
+    if not all_tracks and not track_name:
+        click.echo("Error: provide a track name or use --all.", err=True)
+        raise SystemExit(1)
+
+    contents = get_playlist_contents(playlist_id)
+    if not contents:
+        click.echo(f"Error: no tracks found in playlist '{playlist_name}'.", err=True)
+        raise SystemExit(1)
+
+    if not all_tracks:
+        contents = [c for c in contents if track_name.lower() in (c.Title or "").lower()]
+        if not contents:
+            click.echo(
+                f"Error: no track matching '{track_name}' in playlist '{playlist_name}'.",
+                err=True,
+            )
+            raise SystemExit(1)
+
+    if len(contents) > 1 and sys.stderr.isatty():
+        with click.progressbar(
+            contents, label="Loading tracks", show_pos=True, file=sys.stderr
+        ) as bar:
+            tracks = load_tracks(bar)
+    else:
+        tracks = load_tracks(contents)
+
+    if not tracks:
+        click.echo("Error: none of the selected tracks could be loaded.", err=True)
+        raise SystemExit(1)
+    return tracks
 
 
 def _format_time(ms: float) -> str:
@@ -166,28 +205,12 @@ def propose(playlist_name, track_name, all_tracks, offset, loop_bars):
         click.echo(f"Error: playlist '{playlist_name}' not found.", err=True)
         raise SystemExit(1)
 
-    tracks = load_playlist_tracks(playlist.ID)
-    if not tracks:
-        click.echo(f"Error: no tracks found in playlist '{playlist_name}'.", err=True)
-        raise SystemExit(1)
-
+    tracks = _load_selected_tracks(playlist.ID, playlist_name, track_name, all_tracks)
     strategy = CueStrategy(memory_offset_bars=offset, loop_length_bars=loop_bars)
 
-    if all_tracks:
-        for t in tracks:
-            proposal = strategy.propose(t)
-            _print_proposal(proposal, t)
-    elif track_name:
-        matched = [t for t in tracks if track_name.lower() in t.title.lower()]
-        if not matched:
-            click.echo(f"Error: no track matching '{track_name}' in playlist.", err=True)
-            raise SystemExit(1)
-        for t in matched:
-            proposal = strategy.propose(t)
-            _print_proposal(proposal, t)
-    else:
-        click.echo("Error: provide a track name or use --all.", err=True)
-        raise SystemExit(1)
+    for t in tracks:
+        proposal = strategy.propose(t)
+        _print_proposal(proposal, t)
 
 
 @cli.command()
@@ -203,11 +226,7 @@ def compare(playlist_name, track_name, all_tracks, offset, loop_bars):
         click.echo(f"Error: playlist '{playlist_name}' not found.", err=True)
         raise SystemExit(1)
 
-    tracks = load_playlist_tracks(playlist.ID)
-    if not tracks:
-        click.echo(f"Error: no tracks found in playlist '{playlist_name}'.", err=True)
-        raise SystemExit(1)
-
+    tracks = _load_selected_tracks(playlist.ID, playlist_name, track_name, all_tracks)
     strategy = CueStrategy(memory_offset_bars=offset, loop_length_bars=loop_bars)
 
     total_matches = 0
@@ -224,17 +243,10 @@ def compare(playlist_name, track_name, all_tracks, offset, loop_bars):
             click.echo(f"\n{'=' * 60}")
             click.echo(f"  Overall accuracy: {total_matches}/{total_cues} ({pct:.0f}%)")
             click.echo(f"{'=' * 60}")
-    elif track_name:
-        matched = [t for t in tracks if track_name.lower() in t.title.lower()]
-        if not matched:
-            click.echo(f"Error: no track matching '{track_name}' in playlist.", err=True)
-            raise SystemExit(1)
-        for t in matched:
+    else:
+        for t in tracks:
             proposal = strategy.propose(t)
             _print_comparison(proposal, t)
-    else:
-        click.echo("Error: provide a track name or use --all.", err=True)
-        raise SystemExit(1)
 
 
 @cli.command()
@@ -256,7 +268,7 @@ def viz(playlist, track_name, all_tracks, compare_mode, offset, loop_bars, outpu
         click.echo(f"Playlist '{playlist}' not found.", err=True)
         raise SystemExit(1)
 
-    tracks = load_playlist_tracks(pl.ID)
+    tracks = _load_selected_tracks(pl.ID, playlist, track_name, all_tracks)
     strategy = CueStrategy(memory_offset_bars=offset, loop_length_bars=loop_bars)
 
     if all_tracks:
@@ -274,16 +286,7 @@ def viz(playlist, track_name, all_tracks, compare_mode, offset, loop_bars, outpu
             safe_name = "".join(c if c.isalnum() or c in " -_" else "" for c in playlist).strip().replace(" ", "-").lower()
             out_path = pathlib.Path(f"{safe_name}-cues.html")
     else:
-        if not track_name:
-            click.echo("Provide a track name or use --all.", err=True)
-            raise SystemExit(1)
-
-        matches = [t for t in tracks if track_name.lower() in t.title.lower()]
-        if not matches:
-            click.echo(f"No track matching '{track_name}' in playlist '{playlist}'.", err=True)
-            raise SystemExit(1)
-
-        track = matches[0]
+        track = tracks[0]
         if not track.phrases:
             click.echo(f"{track.title} has no phrase data.", err=True)
             raise SystemExit(1)
@@ -321,26 +324,11 @@ def review(playlist, track_name, all_tracks, offset, loop_bars, output):
         click.echo(f"Playlist '{playlist}' not found.", err=True)
         raise SystemExit(1)
 
-    tracks = load_playlist_tracks(pl.ID)
-    if not tracks:
-        click.echo(f"No tracks found in playlist '{playlist}'.", err=True)
-        raise SystemExit(1)
-
+    tracks = _load_selected_tracks(pl.ID, playlist, track_name, all_tracks)
     strategy = CueStrategy(memory_offset_bars=offset, loop_length_bars=loop_bars)
 
-    if all_tracks:
-        selected = tracks
-    elif track_name:
-        selected = [t for t in tracks if track_name.lower() in t.title.lower()]
-        if not selected:
-            click.echo(f"No track matching '{track_name}' in playlist '{playlist}'.", err=True)
-            raise SystemExit(1)
-    else:
-        click.echo("Provide a track name or use --all.", err=True)
-        raise SystemExit(1)
-
     pairs = []
-    for t in selected:
+    for t in tracks:
         if t.phrases:
             pairs.append((t, strategy.propose(t)))
         else:
