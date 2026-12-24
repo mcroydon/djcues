@@ -33,11 +33,11 @@ class _FakeDb:
     def get_cue(self, ContentID):
         return []
 
-    def read_anlz_files(self, content):
+    def get_anlz_paths(self, content):
         self.anlz_reads.append(content.Title)
         if content.Title in self.unreadable:
-            raise ValueError("bad file")
-        return {}
+            raise FileNotFoundError("no analysis files")
+        return {"DAT": None, "EXT": None, "2EX": None}
 
 
 @pytest.fixture
@@ -50,7 +50,7 @@ def use_db(monkeypatch):
     return _use
 
 
-def test_load_track_parses_analysis_files_once(use_db):
+def test_load_track_reads_analysis_files_once(use_db):
     fake = use_db(["One"])
     db.load_track(fake.contents[0])
     assert fake.anlz_reads == ["One"]
