@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from typing import Any
 
 from pyrekordbox import Rekordbox6Database
@@ -39,15 +40,26 @@ def find_playlist(name: str) -> Any | None:
     return folder_match
 
 
-def _extract_beat_grid(track_content: Any) -> BeatGrid:
+def _read_anlz_files(track_content: Any) -> dict[Any, Any]:
+    """Parse a track's ANLZ files, or return an empty dict if they can't be read.
+
+    Parsing dominates track loading time, so do it once per track and pass the
+    result to each extractor.
+    """
+    try:
+        return get_db().read_anlz_files(track_content)
+    except Exception as e:
+        logger.warning("Could not read analysis files for %s: %s", track_content.Title, e)
+        return {}
+
+
+def _extract_beat_grid(track_content: Any, anlz_files: dict[Any, Any]) -> BeatGrid:
     """Extract BPM and first beat position from a track's analysis files."""
-    db = get_db()
     bpm = track_content.BPM / 100
 
     # Try to get first beat from ANLZ beat grid
     first_beat_ms = 0.0
     try:
-        anlz_files = db.read_anlz_files(track_content)
         for path, af in anlz_files.items():
             if path.suffix == ".DAT":
                 for tag in af.tags:
@@ -63,13 +75,13 @@ def _extract_beat_grid(track_content: Any) -> BeatGrid:
     return BeatGrid(first_beat_ms=first_beat_ms, bpm=bpm)
 
 
-def _extract_phrases(track_content: Any, beat_grid: BeatGrid) -> list[Phrase]:
+def _extract_phrases(
+    track_content: Any, anlz_files: dict[Any, Any], beat_grid: BeatGrid
+) -> list[Phrase]:
     """Extract PSSI phrase structure from a track's ANLZ EXT file."""
-    db = get_db()
     phrases: list[Phrase] = []
 
     try:
-        anlz_files = db.read_anlz_files(track_content)
         for path, af in anlz_files.items():
             if path.suffix == ".EXT":
                 for tag in af.tags:
@@ -125,11 +137,11 @@ def _extract_cues(track_content: Any) -> list[CuePoint]:
     return cues
 
 
-def _extract_waveform(track_content: Any, max_points: int = 800) -> list[WaveformPoint] | None:
+def _extract_waveform(
+    track_content: Any, anlz_files: dict[Any, Any], max_points: int = 800
+) -> list[WaveformPoint] | None:
     """Extract color waveform from PWV5 tag, downsampled for display."""
-    db = get_db()
     try:
-        anlz_files = db.read_anlz_files(track_content)
         for path, af in anlz_files.items():
             if path.suffix == ".EXT":
                 for tag in af.tags:
@@ -188,10 +200,11 @@ def _extract_vocal_track(track_content: Any) -> list[int] | None:
 
 def load_track(track_content: Any) -> Track:
     """Load a single track with all analysis data."""
-    beat_grid = _extract_beat_grid(track_content)
-    phrases = _extract_phrases(track_content, beat_grid)
+    anlz_files = _read_anlz_files(track_content)
+    beat_grid = _extract_beat_grid(track_content, anlz_files)
+    phrases = _extract_phrases(track_content, anlz_files, beat_grid)
     cues = _extract_cues(track_content)
-    waveform = _extract_waveform(track_content)
+    waveform = _extract_waveform(track_content, anlz_files)
     vocal_track = _extract_vocal_track(track_content)
 
     artist_name = ""
@@ -213,14 +226,23 @@ def load_track(track_content: Any) -> Track:
     )
 
 
+def get_playlist_contents(playlist_id: int) -> list[Any]:
+    """Get the database entries for a playlist's tracks, without analysis data."""
+    songs = get_db().get_playlist_songs(PlaylistID=playlist_id)
+    return [song.Content for song in songs if song.Content is not None]
+
+
+def load_tracks(contents: Iterable[Any]) -> list[Track]:
+    """Load full analysis data for the given tracks, skipping any that fail."""
+    tracks: list[Track] = []
+    for content in contents:
+        try:
+            tracks.append(load_track(content))
+        except Exception as e:
+            logger.warning("Skipping track %s: %s", content.Title, e)
+    return tracks
+
+
 def load_playlist_tracks(playlist_id: int) -> list[Track]:
     """Load all tracks from a playlist with full analysis data."""
-    db = get_db()
-    songs = list(db.get_playlist_songs(PlaylistID=playlist_id))
-    tracks: list[Track] = []
-    for song in songs:
-        try:
-            tracks.append(load_track(song.Content))
-        except Exception as e:
-            logger.warning("Skipping track %s: %s", song.Content.Title, e)
-    return tracks
+    return load_tracks(get_playlist_contents(playlist_id))
